@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
+from openpilot.cereal import log
 from openpilot.selfdrive.controls.carnival_radar import CarnivalRadarPolicy
-from openpilot.selfdrive.controls.radard import RadarD
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LEAD_T_IDXS_MODEL, build_model_lead_trajectory
+from openpilot.selfdrive.controls.radard import KalmanParams, RadarD, Track as RadarTrack, get_lead
 from opendbc.car import structs
 
 
@@ -42,6 +44,28 @@ def test_model_led_velocity_when_radar_disagrees():
   assert result["radarTrackId"] == track.identifier
   assert result["dRel"] == 40.0
   assert result["vRel"] == -5.0
+
+
+def test_release_planner_keeps_carnival_model_led_velocity():
+  model_lead = lead()
+  model_lead.t = list(LEAD_T_IDXS_MODEL)
+  model_lead.x = [41.52 + 15.0 * t for t in model_lead.t]
+  model_lead.y = [0.0] * len(model_lead.t)
+  model_lead.v = [15.0] * len(model_lead.t)
+  track = RadarTrack(0xC4101, 8.0, KalmanParams(0.05))
+  track.update(40.0, 0.0, -12.0, 8.0)
+  tracks = {track.identifier: track}
+
+  raw = get_lead(20.0, True, tracks, model_lead, 20.0, 0.95, low_speed_override=False)
+  assert raw["vRel"] == -12.0
+  assert build_model_lead_trajectory(model_lead, log.RadarState.LeadData.new_message(**raw), 20.0, 20.0) is None
+
+  policy = CarnivalRadarPolicy()
+  sample(policy, track, 3)
+  fused = policy.lead(0, tracks, model_lead, model(), 20.0, 20.0, 0.0, 0.95, True, True)
+  trajectory = build_model_lead_trajectory(model_lead, log.RadarState.LeadData.new_message(**fused), 20.0, 20.0)
+  assert fused["vRel"] == -5.0
+  assert trajectory is not None and trajectory[0, 1] == 15.0
 
 
 def test_no_highway_radar_only_lead():
