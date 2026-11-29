@@ -33,7 +33,6 @@ from opendbc.car.hyundai.classic_long_aol import AOL_EXPERIENCE, qualified as qu
 from opendbc.car.hyundai.canfd_stock_aol import qualified as qualified_canfd_stock_aol, qualified_long as qualified_canfd_long_aol
 from opendbc.car.hyundai.canfd_stock_aol import KONA_IDLE_AOL_WORD
 from opendbc.car.hyundai.carnival_steering import conflict_request, safety_rate_limited_unwind
-from opendbc.car.hyundai.ev6_aol import qualified as qualified_ev6_aol
 from opendbc.car.hyundai.g90_longitudinal import G90LongitudinalPolicy
 from opendbc.car.hyundai.gv70_longitudinal import is_gv70, scc_request, suppress_stock_cancel
 from opendbc.car.hyundai.g90_lead import G90LeadState, eligible as g90_lead_eligible
