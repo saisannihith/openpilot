@@ -52,6 +52,7 @@ def test_release_planner_keeps_carnival_model_led_velocity():
   model_lead.x = [41.52 + 15.0 * t for t in model_lead.t]
   model_lead.y = [0.0] * len(model_lead.t)
   model_lead.v = [15.0] * len(model_lead.t)
+  model_lead.a = [0.0] * len(model_lead.t)
   track = RadarTrack(0xC4101, 8.0, KalmanParams(0.05))
   track.update(40.0, 0.0, -12.0, 8.0)
   tracks = {track.identifier: track}
