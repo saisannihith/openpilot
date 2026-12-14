@@ -670,6 +670,9 @@ class CarState(CarStateBase):
     if CP.carFingerprint == CAR.HYUNDAI_IONIQ_6:
       msgs.append(("DRIVE_MODE_EV", math.nan))
     sign_subscription = ("FR_CMR_02_100ms", math.nan)
+    from opendbc.car.hyundai.radar_hda1_startup import deferred_carnival
+    if deferred_carnival(CP):
+      msgs.append(("SCC_CONTROL", math.nan))  # Pre-takeover evidence, not a required LONG input.
     if CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
       msgs.append(sign_subscription)
       if CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING:

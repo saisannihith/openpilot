@@ -7,16 +7,19 @@ import threading
 import pytest
 
 from opendbc.can import CANPacker
-from opendbc.car import car_helpers, gen_empty_fingerprint, make_tester_present_msg, structs
+from opendbc.car import Bus, car_helpers, gen_empty_fingerprint, make_tester_present_msg, structs
 from opendbc.car.hyundai.ecu_startup import Outcome, stock_copy
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.ioniq6_handoff import TimestampedCanPacket
 from opendbc.car.hyundai.radar_hda1_startup import CARS, RadarHDA1Startup, qualified
+from opendbc.car.hyundai.radar_interface import RadarInterface
+from opendbc.car.hyundai.values import CAR
 from opendbc.safety.tests.libsafety import libsafety_py
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.car import card as card_module
+from openpilot.starpilot.vehicle_startup import VehicleStartupOwner
 
 
 def fingerprint(hybrid=False, alternate=False, gear=0x130):
@@ -80,7 +83,7 @@ def physical_frames(ci, tick):
   return frames
 
 
-@pytest.mark.parametrize("identity", sorted(CARS))
+@pytest.mark.parametrize("identity", sorted(CARS - {CAR.KIA_CARNIVAL_4TH_GEN}))
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("alternate", [False, True])
 @pytest.mark.parametrize("gear", [0x130, 0x40, 0x70])
@@ -265,3 +268,119 @@ def test_actual_card_diagnostic_prepare_stock_restore_and_controller_handoff(ide
     finally:
       if card is not None:
         card.vehicle_startup.close()
+
+
+@pytest.mark.parametrize("blocked", (None, "staleControl", "activeControl", "missingScc", "activeScc", "cruiseFault", "diagnosticRejected"))
+def test_carnival_waits_for_inactive_host_before_disabling_factory_scc(blocked):
+  native = libsafety_py.libsafety
+  now = [100_000_000_000]
+  commands, replacements = [], []
+  cp = CarInterface.get_params(CAR.KIA_CARNIVAL_4TH_GEN, fingerprint(alternate=True, gear=0x40), [], True, False, False)
+  assert cp.safetyConfigs[0].safetyParam == 36  # Observed on the affected Friday starts.
+  assert native.set_safety_hooks(int(structs.CarParams.SafetyModel.elm327), 1) == 0
+  native.init_tests()
+
+  def native_tx(frames):
+    for addr, data, bus in frames:
+      assert native.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, data)), hex(addr)
+
+  def query(sender, receiver, bus, addresses, requests, responses):
+    command = requests[0]
+    assert bus == 0 and addresses == [(0x7D0, None)]
+
+    def receive(timeout):
+      commands.append(command)
+      sender([(0x7D0, bytes([len(command)]) + command + bytes(7 - len(command)), 0)])
+      if command == b"\x28\x83\x01":
+        return {(0x7D0, None): b"\x7f\x28\x22"} if blocked == "diagnosticRejected" else {}
+      return {(0x7D0, None): b""}
+
+    return SimpleNamespace(get_data=receive)
+
+  with (OpenpilotPrefix(), patch.dict(os.environ, {"SIMULATION": "0", "AOL_REPLAY_RUNTIME": "1"}),
+        patch("time.clock_gettime_ns", side_effect=lambda clock: now[0]),
+        patch("time.monotonic_ns", side_effect=lambda: now[0]),
+        patch("time.monotonic", side_effect=lambda: now[0] / 1e9),
+        patch("time.sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + int(seconds * 1e9)))):
+    params = Params()
+    params.put_bool("OpenpilotEnabledToggle", True, block=True)
+    params.put_bool("IsOffroad", False, block=True)
+    holder = VehicleStartupOwner()
+    prepared = holder.prepare(cp, CarInterface, (list, native_tx), requested=True, admission=lambda: True,
+                              defer_until_controls=True)
+    owner = holder.owner
+    owner._query, owner.keeper_factory = query, Keeper
+    card = card_module.Car(CI=CarInterface(prepared), RI=RadarInterface(prepared), startup_owner=owner)
+    owner.admission = card.startup_diagnostic_admission
+    control = structs.CarControl(enabled=blocked == "activeControl", latActive=blocked == "activeControl").as_reader()
+
+    def update_messages(*, stale=False):
+      cc = messaging.new_message("carControl", valid=True, logMonoTime=now[0] - (151_000_000 if stale else 0))
+      cc.carControl = control
+      ps = messaging.new_message("pandaStates", 1, valid=True, logMonoTime=now[0])
+      panda = ps.pandaStates[0]
+      panda.safetyModel, panda.safetyParam = native.get_current_safety_mode(), native.get_current_safety_param()
+      panda.ignitionLine = True
+      panda.safetyRxChecksInvalid = not native.safety_config_valid() if card.ci_initialized else False
+      card.sm.update_msgs(now[0] / 1e9, [cc.as_reader(), ps.as_reader()])
+
+    def publish(frames, valid=True):
+      if valid:
+        native_tx(frames)
+        replacements.extend(frames)
+        card.vehicle_startup.sent(frames, valid=True)
+
+    try:
+      assert owner.outcome is Outcome.PENDING
+      assert not owner.before_control(configured=True, sources_current=True, control_current=True)
+      card.CI.update([])
+      # Simulate a startup slower than either Friday failure, with stock SCC still live.
+      for tick in range(1, 721):
+        now[0] += 10_000_000
+        state = card.CI.update([(now[0], physical_frames(card.CI, tick))])
+      assert state.canValid and owner.sources_current(card.CI, now[0])
+      card.controls_update(state, card.sm['carControl'], initialize_only=True)
+      assert not commands and not card.ci_initialized
+      parser = card.CI.can_parsers[Bus.pt]
+      if blocked == "missingScc":
+        parser.message_states[0x1A0].timestamps.clear()
+      if blocked == "activeScc":
+        parser.vl["SCC_CONTROL"]["ACCMode"] = 1
+      if blocked == "cruiseFault":
+        state.accFaulted = True
+      update_messages(stale=blocked == "staleControl")
+      with patch.object(card, "publish_sendcan", side_effect=publish):
+        if blocked == "diagnosticRejected":
+          with pytest.raises(RuntimeError, match="pending ECU disable"):
+            card.controls_update(state, control, initialize_only=True)
+          assert commands == [b"\x10\x03", b"\x28\x83\x01", b"\x10\x03", b"\x28\x00\x01", b"\x10\x01"]
+          assert owner.restored and owner.outcome is Outcome.ABORT_UNCERTAIN and not card.ci_initialized
+          return
+        card.controls_update(state, control, initialize_only=True)
+        if blocked is not None:
+          assert owner.outcome is Outcome.PENDING and not commands and not card.ci_initialized
+          assert not replacements
+          return
+        assert commands == [b"\x10\x03", b"\x28\x83\x01"]
+        assert owner.keeper.running and card.ci_initialized and not replacements
+        assert native.set_safety_hooks(int(cp.safetyConfigs[0].safetyModel.raw), cp.safetyConfigs[0].safetyParam) == 0
+        native.init_tests()
+        update_messages()
+        card.controls_update(state, control, initialize_only=True)
+        assert not replacements
+        for tick in range(721, 825):
+          now[0] += 10_000_000
+          frames = [frame for frame in physical_frames(card.CI, tick) if frame[0] != 0x1A0]
+          state = card.CI.update([(now[0], frames)])
+          native.set_timer(tick * 10_000)
+          for address, data, bus in frames:
+            assert native.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
+          if tick == 820:
+            native.safety_tick()
+        assert state.canValid and not state.accFaulted and native.safety_config_valid()
+        update_messages()
+        card.controls_update(state, control, initialize_only=True)
+        assert any(addr == 0x1A0 and bus == 0 for addr, _, bus in replacements)
+        assert owner.handed_off and not owner.keeper.running and not native.get_controls_allowed()
+    finally:
+      holder.close()

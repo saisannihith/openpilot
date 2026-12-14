@@ -23,6 +23,10 @@ def required(cp):
   )
 
 
+def deferred_carnival(cp):
+  return cp.carFingerprint == CAR.KIA_CARNIVAL_4TH_GEN and required(cp)
+
+
 def qualified(cp):
   allowed = (
     HyundaiFlags.CANFD
@@ -56,6 +60,16 @@ class RadarHDA1Startup(ContinuousECUStartup):
 
   def continuity_required(self):
     return required(self.cp)
+
+  def prepare_when_controls_ready(self, *, admission):
+    if deferred_carnival(self.cp):
+      return self._prepare_pending(admission=admission)
+    return self.prepare(admission=admission)
+
+  def commit_pending(self, ci, *, sources_current, control_current):
+    if not deferred_carnival(ci.CP):
+      raise RuntimeError("Only the radar HDA-I Carnival defers this takeover")
+    self._commit_pending(ci, sources_current=sources_current, control_current=control_current)
 
   def prepare(self, *, admission):
     super().prepare(admission=admission)
@@ -105,11 +119,19 @@ class RadarHDA1Startup(ContinuousECUStartup):
         or now_ns - int(source.timestamps[-1]) > source.timeout_threshold
       ):
         return False
+    if self.outcome is Outcome.PENDING and deferred_carnival(ci.CP):
+      # The optional stock feed must be fresh and inactive before silencing it.
+      stock = parser.message_states.get(parser.dbc.name_to_msg["SCC_CONTROL"].address)
+      return bool(stock is not None and stock.timestamps and stock.counter_fail < MAX_BAD_COUNTER and
+                  self.floor_ns < int(stock.timestamps[-1]) <= now_ns and
+                  now_ns - int(stock.timestamps[-1]) <= 100_000_000 and
+                  parser.vl["SCC_CONTROL"]["ACCMode"] in (0, 4))
     return True
 
   def before_control(self, **context):
-    self.check()
-    return self.outcome is not Outcome.SENT_UNCONFIRMED or (context["configured"] and context["sources_current"] and context["control_current"])
+    if self.outcome is Outcome.PENDING and deferred_carnival(self.cp):
+      return False
+    return super().before_control(**context)
 
   def _warm_stock(self, ci):
     deadline = self.clock() + 3.0

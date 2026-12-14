@@ -113,43 +113,12 @@ class GenericHDA2Startup(RadarHDA2Startup):
   def prepare_when_controls_ready(self, *, admission):
     if not deferred_long(self.cp):
       return self.prepare(admission=admission)
-    if self.outcome is not None or self.closed:
-      raise RuntimeError('Ordinary HDA-II startup preparation is single-use')
-    if admission() is not True:
-      return self.prepare(admission=lambda: False)
-    self.admission = admission
-    self.floor_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    self.outcome = Outcome.PENDING
-    self.prepared_cp = deepcopy(self.cp.to_dict())
-    return self.cp
+    return self._prepare_pending(admission=admission)
 
   def commit_pending(self, ci, *, sources_current, control_current):
-    if (not deferred_long(ci.CP) or self.outcome is not Outcome.PENDING or self.closed or not self.published or
-        ci is not self.ci or not self.prepared_for(ci.CP) or not sources_current or not control_current or
-        self.admission is None or self.admission() is not True):
+    if not deferred_long(ci.CP):
       raise RuntimeError('Ordinary HDA-II takeover requires current diagnostic, source and inactive control admission')
-    try:
-      success = self._disable(self.callbacks[0], self._send, bus=self.bus, addr=self.address,
-                              com_cont_req=self.communication_control_request())
-      if not success or not self.disable_attempted:
-        raise RuntimeError('Ordinary HDA-II pending ECU disable was not sent successfully')
-      self.outcome = Outcome.SENT_UNCONFIRMED
-      self.floor_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-      from opendbc.car import make_tester_present_msg
-      self.keeper = self.keeper_factory(
-        lambda: self.callbacks[1]([make_tester_present_msg(self.address, self.bus, suppress_response=True)]), clock=self.clock)
-      self.keeper.start()
-    except BaseException:
-      if self.keeper is not None:
-        self.keeper.stop()
-      try:
-        restored = not (self.session_attempted or self.disable_attempted) or self._restore()
-      except Exception:
-        restored = False
-      self.outcome = Outcome.ABORT_UNCERTAIN
-      if not restored:
-        raise RuntimeError('Ordinary HDA-II pending takeover failed; stock restoration unverified') from None
-      raise
+    self._commit_pending(ci, sources_current=sources_current, control_current=control_current)
 
   def before_control(self, **context):
     if self.outcome is Outcome.PENDING:

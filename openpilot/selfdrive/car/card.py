@@ -1594,14 +1594,17 @@ class Car:
             owner.ready and owner.published and owner.ci is self.CI and not owner.closed and
             (qualified(self.CP) or legacy_qualified(self.CP)))
 
-  def torque_ev_startup_keepalive(self):
+  def deferred_hyundai_startup_keepalive(self):
     from opendbc.car.hyundai.torque_ev_startup import TorqueEVStartup, required
     from opendbc.car.hyundai.ecu_startup import Outcome
     owner = getattr(getattr(self, 'vehicle_startup', None), 'owner', None)
     from opendbc.car.hyundai.generic_hda2_startup import GenericHDA2Startup, deferred_long
-    return (isinstance(owner, (TorqueEVStartup, GenericHDA2Startup)) and owner.outcome in (Outcome.PENDING, Outcome.SENT_UNCONFIRMED) and
+    from opendbc.car.hyundai.radar_hda1_startup import RadarHDA1Startup, deferred_carnival
+    return (isinstance(owner, (TorqueEVStartup, GenericHDA2Startup, RadarHDA1Startup)) and
+            owner.outcome in (Outcome.PENDING, Outcome.SENT_UNCONFIRMED) and
             owner.ready and owner.published and owner.ci is self.CI and not owner.closed and
-            (required(self.CP) or (isinstance(owner, GenericHDA2Startup) and deferred_long(self.CP))))
+            (required(self.CP) or (isinstance(owner, GenericHDA2Startup) and deferred_long(self.CP)) or
+             (isinstance(owner, RadarHDA1Startup) and deferred_carnival(self.CP))))
 
   def mixed_startup_keepalive(self):
     from opendbc.car.hyundai.blended_longitudinal import BlendedStartup
@@ -1632,7 +1635,7 @@ class Car:
     if initialize_only:
       ioniq6_startup = self.ioniq6_startup_keepalive()
       ev6_startup = self.ev6_startup_keepalive()
-      classic_startup = self.classic_startup_keepalive() or self.torque_ev_startup_keepalive()
+      classic_startup = self.classic_startup_keepalive() or self.deferred_hyundai_startup_keepalive()
       mixed_startup = self.mixed_startup_keepalive()
       now_ns = time.monotonic_ns()
       source_ns = int(self.sm.logMonoTime['carControl'])
@@ -1683,10 +1686,12 @@ class Car:
       self.CI.CC.bolt_cc_metric = self.is_metric
 
     from opendbc.car.hyundai.generic_hda2_startup import GenericHDA2Startup
+    from opendbc.car.hyundai.radar_hda1_startup import RadarHDA1Startup, deferred_carnival
     from opendbc.car.hyundai.ecu_startup import Outcome
     pending_hda2 = (isinstance(self.vehicle_startup.owner, GenericHDA2Startup) and
                         self.vehicle_startup.owner.outcome is Outcome.PENDING)
     startup_owner = self.vehicle_startup.owner
+    carnival_startup = isinstance(startup_owner, RadarHDA1Startup) and deferred_carnival(self.CP)
     if initialize_only and (pending_hda2 or
                             (self.mixed_startup_keepalive() and (startup_owner is None or startup_owner.pending_target))):
       # Fresh disabled controls alone are insufficient: finish the host's
@@ -1705,7 +1710,7 @@ class Car:
       from opendbc.car.hyundai.ev6_startup import EV6Startup
       from opendbc.car.hyundai.ecu_startup import Outcome
       classic = self.vehicle_startup.owner
-      if isinstance(classic, (G90Startup, TorqueEVStartup, EV6Startup, GenericHDA2Startup)) and classic.outcome is Outcome.PENDING:
+      if (isinstance(classic, (G90Startup, TorqueEVStartup, EV6Startup, GenericHDA2Startup)) or carnival_startup) and classic.outcome is Outcome.PENDING:
         now = time.monotonic_ns()
         source = int(self.sm.logMonoTime['carControl'])
         receipt = int(self.sm.recv_time['carControl'] * 1e9)
@@ -1853,7 +1858,8 @@ class Car:
         return
 
     if self.sm.valid['carControl'] and self.sm.all_alive(['carControl']):
-      if self.mixed_startup_keepalive() and (startup_owner is None or not startup_owner.handed_off):
+      if ((self.mixed_startup_keepalive() or carnival_startup) and
+          (startup_owner is None or not startup_owner.handed_off)):
         # The first admitted replacement cycle is always neutral; the actual
         # send receipt, not reaching apply(), transfers diagnostic continuity.
         CC = car.CarControl.new_message().as_reader()
@@ -1960,12 +1966,12 @@ class Car:
       elif self.ioniq6_startup_keepalive():
         self.controls_update(CS, self.sm['carControl'], initialize_only=True)
       elif ((not self.ci_initialized or self.ioniq6_startup_keepalive() or self.gm_startup_keepalive() or self.ev6_startup_keepalive() or
-             self.classic_startup_keepalive() or self.torque_ev_startup_keepalive() or self.mixed_startup_keepalive()) and
+             self.classic_startup_keepalive() or self.deferred_hyundai_startup_keepalive() or self.mixed_startup_keepalive()) and
             self.sm.seen['onroadEvents'] and
             any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
             (self.ioniq6_startup_keepalive() or self.gm_startup_keepalive() or
              (self.aol_replay and native_bootstrap_supported(self.CP)) or self.ev6_startup_keepalive() or
-             self.classic_startup_keepalive() or self.torque_ev_startup_keepalive() or self.mixed_startup_keepalive())):
+             self.classic_startup_keepalive() or self.deferred_hyundai_startup_keepalive() or self.mixed_startup_keepalive())):
         self.controls_update(CS, self.sm['carControl'], initialize_only=True)
 
     radar_can = self._deferred_radar_can

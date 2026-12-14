@@ -33,7 +33,7 @@ def test_all_gm_initializing_steps_keep_servicing_handoff(cp):
   for method in ('gm_startup_keepalive', 'volt_startup_keepalive', 'volt_sdgm_startup_keepalive'):
     setattr(card, method, getattr(Car, method).__get__(card))
   for method in ('ioniq6_startup_keepalive', 'ev6_startup_keepalive', 'classic_startup_keepalive',
-                 'torque_ev_startup_keepalive', 'mixed_startup_keepalive'):
+                 'deferred_hyundai_startup_keepalive', 'mixed_startup_keepalive'):
     setattr(card, method, lambda: False)
   with patch('openpilot.selfdrive.car.card.EventName', SimpleNamespace(selfdriveInitializing=1)):
     for _ in range(600):
@@ -131,7 +131,7 @@ def test_card_replaces_bolt_camera_stream_during_initialization():
                          publish_sendcan=Mock(), _invalidate_feedback_output=Mock())
   card.gm_startup_keepalive = Car.gm_startup_keepalive.__get__(card)
   for method in ('ioniq6_startup_keepalive', 'ev6_startup_keepalive', 'classic_startup_keepalive',
-                 'torque_ev_startup_keepalive', 'mixed_startup_keepalive'):
+                 'deferred_hyundai_startup_keepalive', 'mixed_startup_keepalive'):
     setattr(card, method, lambda: False)
   for tick in range(600):
     now = 12_380_000_000 + tick * 10_000_000
